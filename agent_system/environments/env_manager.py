@@ -133,10 +133,34 @@ class SearchEnvironmentManager(EnvironmentManagerBase):
 class AlfWorldEnvironmentManager(EnvironmentManagerBase):
     def __init__(self, envs, projection_f, config):
         self.memory = SimpleMemory()
+        self._forced_gamefiles = None  # A*PO offline: one-shot forced game assignment
         super().__init__(envs, projection_f, config)
-    
+
+    # ---- A*PO offline V* helpers (deterministic game coverage) ----
+    def get_game_files(self):
+        """Full deterministic gamefile list (for offline V* enumeration)."""
+        return self.envs.get_game_files()
+
+    @property
+    def num_envs(self):
+        """Number of parallel env workers (= AlfworldEnvs.num_processes)."""
+        return self.envs.num_processes
+
+    def set_forced_gamefiles(self, gamefiles):
+        """Make the NEXT reset() load these specific gamefiles (one-shot).
+
+        Used by apo/generate_v_star.py so each offline rollout visits an assigned
+        set of games instead of textworld's random shuffled_cycle, giving zero-waste
+        coverage of the full game set.
+        """
+        self._forced_gamefiles = gamefiles
+
     def reset(self, kwargs):
-        text_obs, image_obs, infos = self.envs.reset()
+        if self._forced_gamefiles is not None:
+            text_obs, image_obs, infos = self.envs.reset_to(self._forced_gamefiles)
+            self._forced_gamefiles = None  # consume one-shot
+        else:
+            text_obs, image_obs, infos = self.envs.reset()
         self.gamefile = parse_gamefile(infos)
         # initialize the history buffer
         self.memory.reset(batch_size = len(text_obs))

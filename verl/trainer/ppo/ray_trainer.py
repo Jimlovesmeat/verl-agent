@@ -61,6 +61,7 @@ from verl.utils.torch_functional import masked_mean
 from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.rollout.async_server import AsyncLLMServerManager
 from gigpo import core_gigpo
+from apo import core_apo
 
 from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
 
@@ -94,6 +95,7 @@ class AdvantageEstimator(str, Enum):
     RLOO = "rloo"
     GRPO_PASSK = "grpo_passk"
     GiGPO = 'gigpo'
+    APO = 'apo'  # A*PO: Optimal Advantage Regression (trajectory-as-action)
 
 
 @dataclass
@@ -222,6 +224,56 @@ def apply_invalid_action_penalty(data: DataProto, invalid_action_penalty_coef=fl
     valid_action_ratio = np.mean(data.non_tensor_batch['is_action_valid'].astype(np.float32)).item()
     metrics = {'episode/valid_action_ratio': valid_action_ratio}
     return data, metrics
+
+def apo_attach_v_star(data: DataProto, v_star_table: dict, beta1: float, reward_scale: float = 1.0):
+    """Attach per-row A*PO V* and the clean per-trajectory reward to the batch.
+
+    A*PO is realized as an advantage (GiGPO-style), so no trajectory arrangement is
+    needed — rows stay independent and memory is constant. This helper only:
+      1. looks up per-row ``V*`` by ``gamefile`` (stable ALFWorld task id); on a miss,
+         falls back to a per-``uid`` empirical soft-value from this batch's returns;
+      2. writes ``batch['v_star']`` and ``batch['apo_traj_reward']`` (the clean episode
+         return, not perturbed by the per-row invalid-action penalty).
+
+    Both r and V* are divided by ``reward_scale`` so they live on A*PO's [0,1] scale
+    (ALFWorld reward = 10*won -> reward_scale=10). The offline V* table is ALREADY
+    normalized in generate_v_star.py; the empirical fallback normalizes here.
+    """
+    traj_uid = data.non_tensor_batch['traj_uid']
+    uid = data.non_tensor_batch['uid']
+    episode_rewards = data.non_tensor_batch['episode_rewards'].astype(np.float32)
+    gamefile = data.non_tensor_batch.get('gamefile', None)
+    bs = len(traj_uid)
+
+    def empirical_v_star_for_uid(u):
+        mask = uid == u
+        _, first_idx = np.unique(traj_uid[mask], return_index=True)
+        returns = episode_rewards[mask][first_idx] / reward_scale  # normalize before soft-value
+        return core_apo.soft_value_from_returns(returns, beta1)
+
+    v_star = np.zeros(bs, dtype=np.float32)
+    n_miss = 0
+    uid_fallback_cache = {}
+    for i in range(bs):
+        gf = gamefile[i] if gamefile is not None else None
+        if gf is not None and v_star_table is not None and gf in v_star_table:
+            v_star[i] = v_star_table[gf]  # offline table already normalized
+        else:
+            u = uid[i]
+            if u not in uid_fallback_cache:
+                uid_fallback_cache[u] = empirical_v_star_for_uid(u)
+            v_star[i] = uid_fallback_cache[u]
+            n_miss += 1
+    if n_miss > 0:
+        print(f"[A*PO] WARNING: {n_miss}/{bs} rows missing gamefile V* lookup; "
+              f"used per-uid empirical soft-value fallback.")
+
+    device = data.batch['input_ids'].device
+    data.batch['v_star'] = torch.tensor(v_star, dtype=torch.float32, device=device)
+    data.batch['apo_traj_reward'] = torch.tensor(
+        episode_rewards / reward_scale, dtype=torch.float32, device=device)
+    return data
+
 
 def compute_response_mask(data: DataProto):
     """Compute the attention mask for the response part of the sequence.
@@ -357,6 +409,23 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             )
         data.batch['advantages'] = advantages
         data.batch['returns'] = returns
+    elif adv_estimator == AdvantageEstimator.APO:
+        # A*PO (Optimal Advantage Regression) realized as a per-token advantage:
+        # A_j = -2*beta2*(beta2*Delta_old_j + V*_j - r_j), broadcast over the trajectory.
+        # A standard per-token PPO loss then reproduces the A*PO regression gradient at
+        # theta=theta_old (ppo_epochs=1, one update/batch — the paper's default).
+        advantages, returns, apo_metrics = core_apo.compute_apo_advantage(
+            old_log_probs=data.batch['old_log_probs'],
+            ref_log_prob=data.batch['ref_log_prob'],
+            response_mask=data.batch['response_mask'],
+            traj_uid=data.non_tensor_batch['traj_uid'],
+            v_star=data.batch['v_star'],
+            traj_reward=data.batch['apo_traj_reward'],
+            beta2=kwargs.get('apo_beta2', 1e-3),
+        )
+        data.batch['advantages'] = advantages
+        data.batch['returns'] = returns
+        data.meta_info['apo_metrics'] = apo_metrics
     else:
         raise NotImplementedError
     return data
@@ -451,7 +520,8 @@ class RayPPOTrainer:
             AdvantageEstimator.REMAX,
             AdvantageEstimator.RLOO,
             AdvantageEstimator.REINFORCE_PLUS_PLUS_BASELINE,
-            AdvantageEstimator.GiGPO
+            AdvantageEstimator.GiGPO,
+            AdvantageEstimator.APO,
         ]:
             self.use_critic = False
         else:
@@ -459,6 +529,24 @@ class RayPPOTrainer:
 
         self._validate_config()
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
+
+        # A*PO: load the offline optimal-value table (keyed by ALFWorld gamefile).
+        self.apo_v_star_table = None
+        if self.config.algorithm.adv_estimator == AdvantageEstimator.APO:
+            self.apo_v_star_table = self._load_apo_v_star_table()
+
+    def _load_apo_v_star_table(self):
+        """Load {gamefile: V*} produced by the offline stage (apo/generate_v_star.py)."""
+        import json
+        path = self.config.algorithm.apo.get("v_star_path", None)
+        if not path or not os.path.exists(path):
+            print(f"[A*PO] v_star_path '{path}' not found; will use per-uid empirical "
+                  f"soft-value fallback for every batch.")
+            return None
+        with open(path, "r") as f:
+            table = json.load(f)
+        print(f"[A*PO] loaded V* table with {len(table)} entries from {path}")
+        return table
 
     def _validate_config(self):
         config = self.config
@@ -1114,7 +1202,18 @@ class RayPPOTrainer:
                             gamma=self.config.algorithm.gamma
                         )
                         batch.batch['step_rewards'] = step_rewards_tensor
-                    
+
+                    if self.config.algorithm.adv_estimator == AdvantageEstimator.APO:
+                        # A*PO: attach offline V* (by gamefile) and the clean per-trajectory
+                        # reward. A*PO is an advantage plug-in, so rows stay independent and
+                        # go through the normal adjust_batch / balance_batch path below.
+                        batch = apo_attach_v_star(
+                            batch,
+                            v_star_table=self.apo_v_star_table,
+                            beta1=self.config.algorithm.apo.beta1,
+                            reward_scale=self.config.algorithm.apo.get('reward_scale', 1.0),
+                        )
+
                     batch = adjust_batch(self.config, batch)
 
                     batch.batch["response_mask"] = compute_response_mask(batch)
@@ -1233,7 +1332,10 @@ class RayPPOTrainer:
                             gigpo_mode=self.config.algorithm.gigpo.mode,
                             gigpo_enable_similarity= self.config.algorithm.gigpo.enable_similarity,
                             gigpo_similarity_thresh=self.config.algorithm.gigpo.similarity_thresh,
+                            apo_beta2=self.config.algorithm.apo.beta2,
                         )
+                        if 'apo_metrics' in batch.meta_info:
+                            metrics.update(batch.meta_info.pop('apo_metrics'))
 
                     # update critic
                     if self.use_critic:

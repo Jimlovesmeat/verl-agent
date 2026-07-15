@@ -75,7 +75,32 @@ class AlfworldWorker:
         obs, infos = self.env.reset()
         infos['observation_text'] = obs
         return obs, infos
-    
+
+    def get_game_files(self):
+        """Return the (fixed, deterministic) list of gamefiles this env can play.
+
+        Used by the A*PO offline V* generation to enumerate the full game set and
+        assign specific games to specific workers (zero-waste coverage). The list
+        order matches AlfredTWEnv.game_files (already deterministic).
+        """
+        return list(self.env.gamefiles)
+
+    def reset_to(self, gamefile):
+        """Deterministically load and reset a SPECIFIC gamefile (offline V* only).
+
+        Bypasses textworld's random shuffled_cycle iterator by loading the given
+        gamefile directly, so the offline pass can visit each game exactly N times.
+        Mirrors TextworldBatchGymEnv.reset() but with an explicit gamefile.
+        """
+        if self.env.batch_env is not None:
+            self.env.batch_env.close()
+        self.env.batch_env.load([gamefile])
+        self.env.last_commands = [None] * self.env.batch_size
+        self.env.obs, infos = self.env.batch_env.reset()
+        obs = self.env.obs
+        infos['observation_text'] = obs
+        return obs, infos
+
     def getobs(self):
         """Get current observation image"""
         image = get_obs_image(self.env)
@@ -173,7 +198,33 @@ class AlfworldEnvs(gym.Env):
 
         return text_obs_list, image_obs_list, info_list
 
-    def getobs(self):
+    def get_game_files(self):
+        """Return the full deterministic gamefile list (queried from worker 0)."""
+        return ray.get(self.workers[0].get_game_files.remote())
+
+    def reset_to(self, gamefiles):
+        """Deterministically reset each worker to an explicitly assigned gamefile.
+
+        Args:
+            gamefiles: list of length ``num_processes``; worker i loads gamefiles[i].
+        Returns the same (text_obs_list, image_obs_list, info_list) tuple as reset().
+        """
+        assert len(gamefiles) == self.num_processes, \
+            f"reset_to expects {self.num_processes} gamefiles, got {len(gamefiles)}"
+
+        futures = [w.reset_to.remote(gf) for w, gf in zip(self.workers, gamefiles)]
+        text_obs_list, info_list = [], []
+        results = ray.get(futures)
+        for i, (obs, info) in enumerate(results):
+            for k in info.keys():
+                info[k] = info[k][0]
+            text_obs_list.append(obs[0])
+            self.prev_admissible_commands[i] = info['admissible_commands']
+            info_list.append(info)
+
+        image_obs_list = self.getobs() if self.multi_modal else None
+        return text_obs_list, image_obs_list, info_list
+
         """
         Ask each worker to return its current frame image.
         Usually needed only for multi-modal environments; otherwise can return None.

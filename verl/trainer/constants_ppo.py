@@ -20,6 +20,13 @@ from ray._private.runtime_env.constants import RAY_JOB_CONFIG_JSON_ENV_VAR
 PPO_RAY_RUNTIME_ENV = {
     "env_vars": {
         "TOKENIZERS_PARALLELISM": "true",
+        # Force HuggingFace offline mode on every Ray worker. Otherwise a worker may try to
+        # reach huggingface.co (e.g. a dataset script HEAD request) and block on a 10s connect
+        # timeout + retries; that desyncs the FSDP/NCCL init across ranks and deadlocks the
+        # worker group at "Capturing CUDA graphs 100%". Model/tokenizer are local, so offline
+        # mode is safe. (Root cause of the A*PO offline/training init hangs.)
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
         "NCCL_DEBUG": "WARN",
         "VLLM_LOGGING_LEVEL": "WARN",
         "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "true",

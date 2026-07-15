@@ -65,7 +65,7 @@ actor_rollout_ref:
     shuffle: False
     ulysses_sequence_parallel_size: 1 # sp size
     policy_loss:
-      loss_mode: "vanilla"
+      loss_mode: "vanilla"  # "vanilla" / "gspo"
     checkpoint:
       contents: ['model', 'optimizer', 'extra']  # with 'hf_model' you can save whole model as hf format, now only use sharded model checkpoint to save space
     optim:
@@ -252,6 +252,13 @@ algorithm:
     mode: "mean_norm" # "mean_norm" or "mean_std_norm"
     enable_similarity: False # whether to use similarity-based anchor state grouping in GiGPO (supported for text-only tasks)
     similarity_thresh: 0.95 # similarity threshold for GiGPO (0.0, 1.0)
+  apo: # A*PO: Optimal Advantage Regression (trajectory-as-action). https://arxiv.org/abs/2505.20686
+    beta1: 0.5      # soft-value temperature for offline V* = beta1*logmeanexp(R/beta1). <0 disables V*, 0 -> mean
+    beta2: 1.0e-3   # A*PO advantage coef: A = -2*beta2*(beta2*sum(logpi_old - logpi_ref) + V* - r)
+    reward_scale: 1.0   # divide episode return (and offline V*) by this to match A*PO's [0,1] scale.
+                        # ALFWorld reward = 10*won -> set 10.0 so r,V* in [0,1] (paper's regime).
+    v_star_path: null   # path to offline {gamefile: V*} JSON produced by apo/generate_v_star.py
+    num_gen_to_use: 8   # number of reference-policy trajectories per task used offline for V*
   filter_groups: # DAPO from https://arxiv.org/abs/2503.14476
     enable: False
     max_num_gen_batches: 10
